@@ -1,173 +1,152 @@
+// Package sohu exposes the sohu kit Domain: a driver a multi-domain host enables
+// with a blank import, and the logic the standalone sohu binary shares with it.
 package sohu
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"fmt"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes sohu as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/sohu-cli/sohu"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// sohu:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone sohu binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the sohu driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the Sohu driver. It carries no state; the per-run client is built
+// by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hosts, and identity for this domain.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "sohu",
-		Hosts:  []string{Host},
+		Hosts:  []string{Host, "www.sohu.com", "news.sohu.com", "search.sohu.com"},
 		Identity: kit.Identity{
 			Binary: "sohu",
-			Short:  "Browse Sohu news and hot topics",
-			Long: `Browse Sohu news and hot topics
+			Short:  "Read public Sohu news and hot topics",
+			Long: `sohu turns sohu.com into a fast, scriptable command line.
 
-sohu reads public sohu data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+Read trending search topics and the latest news articles from the open public
+Sohu APIs, no key required.
+
+Quick start:
+  sohu hot                      show today's top 10 hot search terms
+  sohu hot -n 5                 show top 5 hot terms
+  sohu news                     10 latest news articles
+  sohu news --channel sport     latest sports news
+  sohu news -n 20 -o json       20 articles as JSON`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/sohu-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and the sohu operations onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `sohu page` and
-	// `ant get sohu://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "hot",
+		Group:   "topics",
+		Summary: "List trending search topics on Sohu",
+	}, listHot)
 
-	// List op: members of a page, the home of `sohu links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// sohu://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "news",
+		Group:   "articles",
+		Summary: "Fetch latest news articles from Sohu",
+	}, listNews)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds a Client from the resolved kit Config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
+		c.cfg.UserAgent = cfg.UserAgent
 	}
 	if cfg.Rate > 0 {
-		c.Rate = cfg.Rate
+		c.cfg.Rate = cfg.Rate
 	}
 	if cfg.Retries > 0 {
-		c.Retries = cfg.Retries
+		c.cfg.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.cfg.Timeout = cfg.Timeout
+		c.http.Timeout = cfg.Timeout
 	}
 	return c, nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
+type hotInput struct {
+	Limit   int     `kit:"flag,inherit" help:"max terms to show" default:"10"`
+	Channel string  `kit:"flag" help:"channel filter (accepted but unused)" default:""`
+	Client  *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
+type newsInput struct {
+	Limit   int     `kit:"flag,inherit" help:"max articles to show" default:"10"`
+	Channel string  `kit:"flag" help:"channel: news, sport, ent, tech" default:"news"`
+	Client  *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listHot(ctx context.Context, in hotInput, emit func(HotTerm) error) error {
+	terms, err := in.Client.HotTerms(ctx, in.Limit)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, t := range terms {
+		if err := emit(t); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full sohu.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized sohu reference: %q", input)
+func listNews(ctx context.Context, in newsInput, emit func(Article) error) error {
+	if in.Channel != "" && !ValidChannels[in.Channel] {
+		return errs.Usage("unknown channel %q; use one of: news, sport, ent, tech", in.Channel)
 	}
-	return "page", id, nil
+	articles, err := in.Client.LatestNews(ctx, in.Channel, in.Limit)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, a := range articles {
+		if err := emit(a); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+// --- Resolver ---
+
+// Classify turns any accepted input into the canonical (type, id).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	if input == "" {
+		return "", "", errs.Usage("sohu: empty input")
+	}
+	return "page", input, nil
+}
+
+// Locate returns the canonical URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
 	if uriType != "page" {
 		return "", errs.Usage("sohu has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	return fmt.Sprintf("https://www.sohu.com/%s", id), nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts library errors to kit error types with appropriate exit codes.
 func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if err == ErrNotFound {
+		return errs.NotFound("%s", err.Error())
+	}
 	return err
 }
