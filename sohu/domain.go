@@ -56,6 +56,26 @@ func (Domain) Register(app *kit.App) {
 		Group:   "articles",
 		Summary: "Fetch latest news articles from Sohu",
 	}, listNews)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "channels",
+		Group:   "articles",
+		Summary: "List available Sohu channels",
+	}, listChannels)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "article",
+		Group:   "articles",
+		Summary: "Fetch full article detail by ID or URL",
+		Args:    []kit.Arg{{Name: "id", Help: "article ID, ID_ACCOUNT suffix, or full sohu.com URL"}},
+	}, getArticle)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "search",
+		Group:   "articles",
+		Summary: "Search Sohu for news articles",
+		Args:    []kit.Arg{{Name: "query", Help: "search query string"}},
+	}, searchArticles)
 }
 
 // newClient builds a Client from the resolved kit Config.
@@ -77,6 +97,17 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	return c, nil
 }
 
+// newTestClientWithAllBases is used by integration tests to override all base URLs.
+func newTestClientWithAllBases(searchBase, v2Base, wwwBase string) *Client {
+	cfg := DefaultConfig()
+	cfg.Rate = 0
+	cfg.Retries = 0
+	c := NewClientFromConfig(cfg)
+	c.SetBaseURLs(searchBase, v2Base)
+	c.SetWWWBase(wwwBase)
+	return c
+}
+
 // --- input structs ---
 
 type hotInput struct {
@@ -89,6 +120,22 @@ type newsInput struct {
 	Limit   int     `kit:"flag,inherit" help:"max articles to show" default:"10"`
 	Channel string  `kit:"flag" help:"channel: news, sport, ent, tech" default:"news"`
 	Client  *Client `kit:"inject"`
+}
+
+type channelsInput struct {
+	Client *Client `kit:"inject"`
+}
+
+type articleInput struct {
+	ID     string  `kit:"arg" help:"article ID, ID_ACCOUNT suffix, or full sohu.com URL"`
+	Client *Client `kit:"inject"`
+}
+
+type searchInput struct {
+	Query  string  `kit:"arg" help:"search query"`
+	Page   int     `kit:"flag" help:"result page (1-based)" default:"1"`
+	Limit  int     `kit:"flag,inherit" help:"max results to show" default:"20"`
+	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
@@ -116,6 +163,49 @@ func listNews(ctx context.Context, in newsInput, emit func(Article) error) error
 	}
 	for _, a := range articles {
 		if err := emit(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func listChannels(ctx context.Context, in channelsInput, emit func(Channel) error) error {
+	channels, err := in.Client.Channels(ctx)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, ch := range channels {
+		if err := emit(ch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func getArticle(ctx context.Context, in articleInput, emit func(ArticleDetail) error) error {
+	if in.ID == "" {
+		return errs.Usage("article: id is required")
+	}
+	detail, err := in.Client.ArticleByID(ctx, in.ID)
+	if err != nil {
+		return mapErr(err)
+	}
+	return emit(*detail)
+}
+
+func searchArticles(ctx context.Context, in searchInput, emit func(SearchResult) error) error {
+	if in.Query == "" {
+		return errs.Usage("search: query is required")
+	}
+	results, err := in.Client.Search(ctx, in.Query, in.Page, in.Limit)
+	if err != nil {
+		return mapErr(err)
+	}
+	if len(results) == 0 {
+		return errs.NotFound("no results for %q", in.Query)
+	}
+	for _, r := range results {
+		if err := emit(r); err != nil {
 			return err
 		}
 	}
